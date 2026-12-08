@@ -1,10 +1,16 @@
 """Start the local D435i driver (optional) and OpenVINS with the RealSense configuration.
 
-The RealSense configuration in ``config/realsense`` subscribes to
-``/camera/infra1/image_rect_raw``, ``/camera/infra2/image_rect_raw``, and
-``/camera/imu``. The camera driver therefore runs in the root namespace with
-the node name ``camera``; using its package default namespace would instead
-publish ``/camera/camera/...`` topics.
+Default D435i hardware profile (tuned for VIO + optional RGB dataset recording):
+- Infra1 + Infra2 (Y8 / mono8): 848x480 @ 30 Hz, IR dot emitter OFF, Depth OFF
+- Stereo exposure: auto-exposure ON with hard upper cap <= 8-10 ms (default 8000 us)
+- Mono RGB (RGB8): optional (default ON), 848x480 @ 30 Hz (switchable to 15 Hz),
+  auto_exposure_priority OFF (never drops FPS for exposure)
+- IMU: Gyro 200 Hz + Accel 200 Hz, unite_imu_method=2 (linear interpolation)
+- global_time_enabled: ON across Stereo, RGB, and Motion modules
+
+Launching ``realsense2_camera_node`` directly ensures hardware parameters not listed in
+upstream ``rs_launch.py`` (such as ``depth_module.emitter_enabled``,
+``depth_module.auto_exposure_limit*``, and ``*.global_time_enabled``) are applied cleanly.
 """
 
 import os
@@ -14,31 +20,38 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
 
 
 def _is_true(value):
     return str(value).strip().lower() in ("true", "1", "yes", "on")
 
 
-def _format_realsense_serial(raw):
+def _clean_serial(raw):
     text = str(raw).strip()
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", "\""):
-        inner = text[1:-1].strip()
-    else:
-        inner = text
-    # realsense2_camera expects a quoted string so numeric serials are not parsed as ints.
-    return f"'{inner}'"
+        return text[1:-1].strip()
+    return text
 
 
 launch_args = [
     DeclareLaunchArgument("config", default_value="realsense", description="OpenVINS config directory."),
     DeclareLaunchArgument("config_path", default_value="", description="Explicit estimator_config.yaml path."),
-    DeclareLaunchArgument("start_camera", default_value="true", description="Start realsense2_camera driver."),
+    DeclareLaunchArgument("start_camera", default_value="true", description="Start realsense2_camera_node."),
     DeclareLaunchArgument(
         "serial_no",
         default_value="",
         description="Optional D435i serial number (empty uses the first detected camera).",
     ),
+    DeclareLaunchArgument("enable_color", default_value="true", description="Enable mono RGB stream."),
+    DeclareLaunchArgument("color_fps", default_value="30", description="RGB FPS (30 or 15 if frames drop)."),
+    DeclareLaunchArgument(
+        "infra_exposure_limit_us",
+        default_value="8000",
+        description="Stereo IR auto-exposure upper limit in microseconds (<= 8000-10000 us).",
+    ),
+    DeclareLaunchArgument("gyro_fps", default_value="200", description="Gyroscope FPS."),
+    DeclareLaunchArgument("accel_fps", default_value="200", description="Accelerometer FPS."),
     DeclareLaunchArgument("namespace", default_value="ov_msckf", description="OpenVINS namespace."),
     DeclareLaunchArgument("verbosity", default_value="INFO", description="OpenVINS print verbosity."),
     DeclareLaunchArgument("use_stereo", default_value="true", description="Enable stereo tracking."),
@@ -59,29 +72,61 @@ def launch_setup(context):
     actions = []
 
     if _is_true(value("start_camera")):
-        realsense_share = get_package_share_directory("realsense2_camera")
+        enable_color = _is_true(value("enable_color"))
+        color_fps = int(value("color_fps"))
+        if color_fps not in (15, 30):
+            raise RuntimeError(
+                f"Unsupported color_fps={color_fps}. Only 30 or 15 Hz is allowed for 848x480 RGB."
+            )
+        exposure_limit_us = int(value("infra_exposure_limit_us"))
+        gyro_fps = int(value("gyro_fps"))
+        accel_fps = int(value("accel_fps"))
+
+        cam_params = {
+            "serial_no": _clean_serial(value("serial_no")),
+            "enable_depth": False,
+            "enable_infra1": True,
+            "enable_infra2": True,
+            "depth_module.infra_profile": "848x480x30",
+            "depth_module.infra1_format": "Y8",
+            "depth_module.infra2_format": "Y8",
+            "depth_module.emitter_enabled": 0,
+            "depth_module.enable_auto_exposure": True,
+            "depth_module.auto_exposure_limit_toggle": True,
+            "depth_module.auto_exposure_limit": exposure_limit_us,
+            "depth_module.global_time_enabled": True,
+            "enable_color": enable_color,
+            "rgb_camera.color_profile": f"848x480x{color_fps}",
+            "rgb_camera.color_format": "RGB8",
+            "rgb_camera.enable_auto_exposure": True,
+            "rgb_camera.auto_exposure_priority": False,
+            "rgb_camera.global_time_enabled": True,
+            "enable_gyro": True,
+            "enable_accel": True,
+            "gyro_fps": gyro_fps,
+            "accel_fps": accel_fps,
+            "unite_imu_method": 2,
+            "motion_module.global_time_enabled": True,
+        }
+
+        # Prefer JetPack RSUSB librealsense2 when installed so D435i IMU works without kernel HID patches.
+        rsusb_lib = os.environ.get("RSUSB_LIB_DIR", "/home/jetson/px4_openvins_exp/rsusb_install/lib")
+        additional_env = {}
+        if os.path.isdir(rsusb_lib):
+            existing_ld = os.environ.get("LD_LIBRARY_PATH", "")
+            parts = [p for p in existing_ld.split(":") if p and p != rsusb_lib]
+            additional_env["LD_LIBRARY_PATH"] = ":".join([rsusb_lib] + parts)
+
         actions.append(
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(
-                    os.path.join(realsense_share, "launch", "rs_launch.py")
-                ),
-                launch_arguments={
-                    "serial_no": _format_realsense_serial(value("serial_no")),
-                    "camera_namespace": "/",
-                    "camera_name": "camera",
-                    "enable_color": "false",
-                    "enable_depth": "false",
-                    "enable_infra1": "true",
-                    "enable_infra2": "true",
-                    "depth_module.infra_profile": "848x480x30",
-                    # Keep IR cameras for VIO, but disable the depth IR laser/speckle emitter.
-                    "depth_module.emitter_enabled": "0",
-                    "enable_gyro": "true",
-                    "enable_accel": "true",
-                    "gyro_fps": "200",
-                    "accel_fps": "200",
-                    "unite_imu_method": "2",
-                }.items(),
+            Node(
+                package="realsense2_camera",
+                executable="realsense2_camera_node",
+                namespace="/",
+                name="camera",
+                output="screen",
+                parameters=[cam_params],
+                additional_env=additional_env,
+                emulate_tty=True,
             )
         )
 
