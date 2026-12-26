@@ -1,114 +1,235 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction, TimerAction
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration, TextSubstitution
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from ament_index_python.packages import get_package_share_directory, get_package_prefix
+from launch_ros.parameter_descriptions import ParameterValue
+from ament_index_python.packages import get_package_share_directory
+import math
 import os
-import sys
+
+
+def _is_true(value):
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
+
 
 launch_args = [
-    DeclareLaunchArgument(name="namespace", default_value="ov_msckf", description="namespace"),
+    # Estimator configuration
     DeclareLaunchArgument(
-        name="ov_enable", default_value="true", description="enable OpenVINS node"
-    ),
-    DeclareLaunchArgument(
-        name="rviz_enable", default_value="false", description="enable rviz node"
-    ),
-    DeclareLaunchArgument(
-        name="config",
+        "config",
         default_value="euroc_mav",
-        description="euroc_mav, tum_vi, rpng_aruco...",
+        description="configuration directory containing estimator_config.yaml",
     ),
     DeclareLaunchArgument(
-        name="config_path",
+        "config_path",
         default_value="",
-        description="path to estimator_config.yaml. If not given, determined based on provided 'config' above",
+        description="explicit estimator_config.yaml; otherwise use config",
     ),
+
+    # Node namespace, logging, and RViz
+    DeclareLaunchArgument("namespace", default_value="ov_msckf"),
+    DeclareLaunchArgument("ov_enable", default_value="true", description="enable OpenVINS node"),
     DeclareLaunchArgument(
-        name="verbosity",
+        "verbosity",
         default_value="INFO",
         description="ALL, DEBUG, INFO, WARNING, ERROR, SILENT",
     ),
+    DeclareLaunchArgument("rviz", default_value="false", description="start RViz"),
+    DeclareLaunchArgument("rviz_enable", default_value="false", description="alias for rviz"),
+
+    # Camera setup
+    DeclareLaunchArgument("max_cameras", default_value="2"),
+    DeclareLaunchArgument("use_stereo", default_value="true"),
+
+    # Dataset and ROS 2 bag playback
+    DeclareLaunchArgument("dataset", default_value="V1_01_easy"),
     DeclareLaunchArgument(
-        name="use_stereo",
-        default_value="true",
-        description="if we have more than 1 camera, if we should try to track stereo constraints between pairs",
-    ),
-    DeclareLaunchArgument(
-        name="max_cameras",
-        default_value="2",
-        description="how many cameras we have 1 = mono, 2 = stereo, >2 = binocular (all mono tracking)",
-    ),
-    DeclareLaunchArgument(
-        name="save_total_state",
+        "dobag",
         default_value="false",
-        description="record the total state with calibration and features to a txt file",
-    )
+        description="play the ROS 2 bag; false subscribes to live topics",
+    ),
+    DeclareLaunchArgument(
+        "bag",
+        default_value="",
+        description="bag directory; empty uses ~/datasets/euroc/<dataset>_db",
+    ),
+    DeclareLaunchArgument(
+        "bag_start",
+        default_value="0",
+        description="skip this many seconds from the beginning of the bag",
+    ),
+    DeclareLaunchArgument("bag_rate", default_value="1", description="positive playback rate"),
+    DeclareLaunchArgument(
+        "bag_topics",
+        default_value="/imu0 /cam0/image_raw /cam1/image_raw",
+        description="space-separated topics to play from the bag; empty plays all topics",
+    ),
+
+    # Estimated trajectory and timing output
+    DeclareLaunchArgument("dosave", default_value="false", description="start ov_eval/pose_to_file"),
+    DeclareLaunchArgument("path_est", default_value="/tmp/traj_estimate.txt"),
+    DeclareLaunchArgument("dotime", default_value="false", description="record estimator timing"),
+    DeclareLaunchArgument("path_time", default_value="/tmp/traj_timing.txt"),
+
+    # Groundtruth trajectory alignment and display
+    DeclareLaunchArgument("dolivetraj", default_value="false", description="start ov_eval/live_align_trajectory"),
+    DeclareLaunchArgument(
+        "alignment_type",
+        default_value="posyaw",
+        choices=["posyaw", "posyawsingle", "se3", "se3single", "sim3", "none"],
+    ),
+    DeclareLaunchArgument(
+        "path_gt",
+        default_value="",
+        description="GT CSV or TXT; empty finds EuRoC ASL GT beside the bag",
+    ),
+
+    # Full estimator state output
+    DeclareLaunchArgument("save_total_state", default_value="false"),
 ]
 
+
 def launch_setup(context):
-    config_path = LaunchConfiguration("config_path").perform(context)
-    if not config_path:
-        configs_dir = os.path.join(get_package_share_directory("ov_msckf"), "config")
-        available_configs = os.listdir(configs_dir)
-        config = LaunchConfiguration("config").perform(context)
-        if config in available_configs:
-            config_path = os.path.join(
-                            get_package_share_directory("ov_msckf"),
-                            "config",config,"estimator_config.yaml"
-                        )
-        else:
-            return [
-                LogInfo(
-                    msg="ERROR: unknown config: '{}' - Available configs are: {} - not starting OpenVINS".format(
-                        config, ", ".join(available_configs)
-                    )
-                )
-            ]
-    else:
-        if not os.path.isfile(config_path):
-            return [
-                LogInfo(
-                    msg="ERROR: config_path file: '{}' - does not exist. - not starting OpenVINS".format(
-                        config_path)
-                    )
-            ]
-    node1 = Node(
+    value = lambda key: LaunchConfiguration(key).perform(context)
+    bag = value("bag") or os.path.join(os.path.expanduser("~/datasets/euroc"), value("dataset") + "_db")
+    dobag = _is_true(value("dobag"))
+    dolivetraj = _is_true(value("dolivetraj"))
+    rviz_enabled = _is_true(value("rviz")) or _is_true(value("rviz_enable"))
+    bag_start, bag_rate = float(value("bag_start")), float(value("bag_rate"))
+
+    if not math.isfinite(bag_start) or bag_start < 0 or not math.isfinite(bag_rate) or bag_rate <= 0:
+        raise RuntimeError("bag_start must be finite and nonnegative; bag_rate must be finite and positive")
+    if dobag and not os.path.isfile(os.path.join(bag, "metadata.yaml")):
+        raise RuntimeError("ROS 2 bag metadata does not exist: " + bag)
+
+    share_dir = get_package_share_directory("ov_msckf")
+    config = value("config") or "euroc_mav"
+    config_path = value("config_path") or os.path.join(share_dir, "config", config, "estimator_config.yaml")
+    if not os.path.isfile(config_path):
+        raise RuntimeError("Estimator config does not exist: " + config_path)
+
+    path_gt = value("path_gt")
+    if dolivetraj:
+        if not path_gt and config.startswith("euroc_"):
+            sequence = os.path.basename(os.path.normpath(bag))
+            if sequence.endswith("_db"):
+                sequence = sequence[:-3]
+            path_gt = os.path.join(
+                os.path.dirname(bag),
+                "ASL",
+                sequence,
+                "mav0",
+                "state_groundtruth_estimate0",
+                "data.csv",
+            )
+        if not path_gt or not os.path.isfile(path_gt):
+            raise RuntimeError("dolivetraj requires a valid groundtruth CSV or TXT: " + path_gt)
+
+    namespace = value("namespace")
+    topic_root = "/" + namespace.strip("/") if namespace.strip("/") else ""
+    parameter = lambda key, kind: ParameterValue(LaunchConfiguration(key), value_type=kind)
+
+    actions = []
+
+    estimator = Node(
         package="ov_msckf",
         executable="run_subscribe_msckf",
+        namespace=namespace,
         condition=IfCondition(LaunchConfiguration("ov_enable")),
-        namespace=LaunchConfiguration("namespace"),
-        output='screen',
-        parameters=[
-            {"verbosity": LaunchConfiguration("verbosity")},
-            {"use_stereo": LaunchConfiguration("use_stereo")},
-            {"max_cameras": LaunchConfiguration("max_cameras")},
-            {"save_total_state": LaunchConfiguration("save_total_state")},
-            {"config_path": config_path},
+        output="screen",
+        parameters=[{
+            "config_path": config_path,
+            "verbosity": parameter("verbosity", str),
+            "use_stereo": parameter("use_stereo", bool),
+            "max_cameras": parameter("max_cameras", int),
+            "record_timing_information": parameter("dotime", bool),
+            "record_timing_filepath": parameter("path_time", str),
+            "save_total_state": parameter("save_total_state", bool),
+        }],
+    )
+    actions.append(estimator)
+
+    recorder = Node(
+        package="ov_eval",
+        executable="pose_to_file",
+        name="recorder_estimate",
+        namespace=namespace,
+        condition=IfCondition(LaunchConfiguration("dosave")),
+        output="screen",
+        parameters=[{
+            "topic": topic_root + "/poseimu",
+            "topic_type": "PoseWithCovarianceStamped",
+            "output": parameter("path_est", str),
+        }],
+    )
+    actions.append(recorder)
+
+    aligner = Node(
+        package="ov_eval",
+        executable="live_align_trajectory",
+        name="live_align_trajectory",
+        namespace=namespace,
+        condition=IfCondition(LaunchConfiguration("dolivetraj")),
+        output="log",
+        parameters=[{
+            "alignment_type": parameter("alignment_type", str),
+            "path_gt": path_gt,
+        }],
+        remappings=[
+            ("/ov_msckf/pathimu", topic_root + "/pathimu"),
+            ("/ov_msckf/pathgt", topic_root + "/pathgt"),
         ],
     )
+    actions.append(aligner)
 
-    node2 = Node(
-        package="rviz2",
-        executable="rviz2",
-        condition=IfCondition(LaunchConfiguration("rviz_enable")),
-        arguments=[
-            "-d"
-            + os.path.join(
-                get_package_share_directory("ov_msckf"), "launch", "display_ros2.rviz"
-            ),
-            "--ros-args",
-            "--log-level",
-            "warn",
-            ],
-    )
+    if rviz_enabled:
+        rviz_topics = [
+            "pathimu",
+            "pathgt",
+            "poseimu",
+            "odomimu",
+            "trackhist",
+            "points_msckf",
+            "points_slam",
+            "points_aruco",
+            "points_sim",
+            "loop_depth_colored",
+            "loop_feats",
+        ]
+        actions.append(
+            Node(
+                package="rviz2",
+                executable="rviz2",
+                arguments=[
+                    "-d",
+                    os.path.join(share_dir, "launch", "display_ros2.rviz"),
+                    "--ros-args",
+                    "--log-level",
+                    "warn",
+                ],
+                remappings=[("/ov_msckf/" + topic, topic_root + "/" + topic) for topic in rviz_topics],
+            )
+        )
 
-    return [node1, node2]
+    if dobag:
+        bag_cmd = [
+            "ros2", "bag", "play", bag,
+            "--start-offset", str(bag_start),
+            "--rate", str(bag_rate),
+            "--disable-keyboard-controls",
+        ]
+        bag_topics = value("bag_topics").split()
+        if bag_topics:
+            bag_cmd.extend(["--topics", *bag_topics])
+        actions.append(
+            TimerAction(
+                period=3.0,
+                actions=[ExecuteProcess(cmd=bag_cmd, output="screen")],
+            )
+        )
+
+    return actions
 
 
 def generate_launch_description():
-    opfunc = OpaqueFunction(function=launch_setup)
-    ld = LaunchDescription(launch_args)
-    ld.add_action(opfunc)
-    return ld
+    return LaunchDescription(launch_args + [OpaqueFunction(function=launch_setup)])
