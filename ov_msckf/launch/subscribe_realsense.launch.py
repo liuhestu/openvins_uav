@@ -17,7 +17,7 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogInfo, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -32,6 +32,21 @@ def _clean_serial(raw):
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", "\""):
         return text[1:-1].strip()
     return text
+
+
+def _camera_driver_running():
+    my_pid = os.getpid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == my_pid:
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as f:
+                args = [a.decode("utf-8", errors="ignore") for a in f.read().split(b"\x00") if a]
+        except OSError:
+            continue
+        if any(os.path.basename(arg) == "realsense2_camera_node" for arg in args):
+            return True
+    return False
 
 
 launch_args = [
@@ -71,7 +86,11 @@ def launch_setup(context):
     ov_msckf_share = get_package_share_directory("ov_msckf")
     actions = []
 
-    if _is_true(value("start_camera")):
+    if _is_true(value("start_camera")) and _camera_driver_running():
+        actions.append(
+            LogInfo(msg="[subscribe_realsense] Detected running realsense2_camera_node -> reusing it (skipping duplicate driver).")
+        )
+    elif _is_true(value("start_camera")):
         enable_color = _is_true(value("enable_color"))
         color_fps = int(value("color_fps"))
         if color_fps not in (15, 30):
