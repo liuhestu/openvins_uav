@@ -98,6 +98,9 @@ public:
   void initialize_with_gt(Eigen::Matrix<double, 17, 1> imustate);
 
   /// If we are initialized or not
+  // Called in the same callback group that feeds the startup IMU buffer.
+  bool imu_window_admitted() const { return startup_imu_buffer.ready(); }
+
   bool initialized() { return is_initialized_vio && timelastupdate != -1; }
 
   /// Timestamp that the system was initialized at

@@ -3,7 +3,7 @@
 Default D435i hardware profile (tuned for VIO + optional RGB dataset recording):
 - Infra1 + Infra2 (Y8 / mono8): 848x480 @ 30 Hz, IR dot emitter OFF, Depth OFF
 - Stereo exposure: auto-exposure ON with hard upper cap <= 8-10 ms (default 8000 us)
-- Mono RGB (RGB8): optional (default ON), 848x480 @ 30 Hz (switchable to 15 Hz),
+- Mono RGB (RGB8): optional (default OFF for VIO; use record_flight.launch.py or enable_color:=true), 848x480 @ 30/15 Hz,
   auto_exposure_priority OFF (never drops FPS for exposure)
 - IMU: Gyro 200 Hz + Accel 200 Hz, unite_imu_method=2 (linear interpolation)
 - global_time_enabled: ON across Stereo, RGB, and Motion modules
@@ -52,13 +52,16 @@ def _camera_driver_running():
 launch_args = [
     DeclareLaunchArgument("config", default_value="realsense", description="OpenVINS config directory."),
     DeclareLaunchArgument("config_path", default_value="", description="Explicit estimator_config.yaml path."),
+    DeclareLaunchArgument("use_sim_time", default_value="false"),
+    DeclareLaunchArgument("live_clock_guard", default_value="true"),
+    DeclareLaunchArgument("initial_reset", default_value="true", description="Reset the D435i only when starting a new driver."),
     DeclareLaunchArgument("start_camera", default_value="true", description="Start realsense2_camera_node."),
     DeclareLaunchArgument(
         "serial_no",
         default_value="",
         description="Optional D435i serial number (empty uses the first detected camera).",
     ),
-    DeclareLaunchArgument("enable_color", default_value="true", description="Enable mono RGB stream."),
+    DeclareLaunchArgument("enable_color", default_value="false", description="Enable mono RGB stream (off by default for VIO)."),
     DeclareLaunchArgument("color_fps", default_value="30", description="RGB FPS (30 or 15 if frames drop)."),
     DeclareLaunchArgument(
         "infra_exposure_limit_us",
@@ -102,6 +105,7 @@ def launch_setup(context):
         accel_fps = int(value("accel_fps"))
 
         cam_params = {
+            "initial_reset": _is_true(value("initial_reset")),
             "serial_no": _clean_serial(value("serial_no")),
             "enable_depth": False,
             "enable_infra1": True,
@@ -149,28 +153,29 @@ def launch_setup(context):
             )
         )
 
-    actions.append(
-        IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                os.path.join(ov_msckf_share, "launch", "subscribe.launch.py")
-            ),
-            launch_arguments={
-                "config": value("config"),
-                "config_path": value("config_path"),
-                "namespace": value("namespace"),
-                "verbosity": value("verbosity"),
-                "use_stereo": value("use_stereo"),
-                "max_cameras": value("max_cameras"),
-                "rviz": value("rviz"),
-                "rviz_enable": value("rviz_enable"),
-                "dosave": value("dosave"),
-                "path_est": value("path_est"),
-                "dotime": value("dotime"),
-                "path_time": value("path_time"),
-                "save_total_state": value("save_total_state"),
-            }.items(),
-        )
+    ov_include = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(ov_msckf_share, "launch", "subscribe.launch.py")
+        ),
+        launch_arguments={
+            "config": value("config"),
+            "use_sim_time": value("use_sim_time"),
+            "live_clock_guard": value("live_clock_guard"),
+            "config_path": value("config_path"),
+            "namespace": value("namespace"),
+            "verbosity": value("verbosity"),
+            "use_stereo": value("use_stereo"),
+            "max_cameras": value("max_cameras"),
+            "rviz": value("rviz"),
+            "rviz_enable": value("rviz_enable"),
+            "dosave": value("dosave"),
+            "path_est": value("path_est"),
+            "dotime": value("dotime"),
+            "path_time": value("path_time"),
+            "save_total_state": value("save_total_state"),
+        }.items(),
     )
+    actions.append(ov_include)
     return actions
 
 

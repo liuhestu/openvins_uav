@@ -188,6 +188,12 @@ protected:
   std::deque<ov_core::CameraData> camera_queue;
   std::mutex camera_queue_mtx;
 
+  bool check_camera_timestamp(int cam_id, double timestamp, double time_delta);
+  bool too_far_ahead(double stamp) const;
+  bool live_clock_guard = true;
+  double last_imu_timestamp = -1.0;
+  double last_processed_camera = -1.0; // protected by camera_queue_mtx
+
   // Last camera message timestamps we have received (mapped by cam id)
   std::map<int, double> camera_last_timestamp;
 

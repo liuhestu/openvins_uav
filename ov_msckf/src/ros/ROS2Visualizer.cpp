@@ -38,6 +38,8 @@ using namespace ov_msckf;
 ROS2Visualizer::ROS2Visualizer(std::shared_ptr<rclcpp::Node> node, std::shared_ptr<VioManager> app, std::shared_ptr<Simulator> sim)
     : _node(node), _app(app), _sim(sim), thread_update_running(false) {
 
+  node->get_parameter_or("live_clock_guard", live_clock_guard, true);
+
   // Setup our transform broadcaster
   mTfBr = std::make_shared<tf2_ros::TransformBroadcaster>(node);
 
@@ -435,6 +437,40 @@ void ROS2Visualizer::visualize_final() {
   PRINT_INFO(REDPURPLE "TIME: %.3f seconds\n\n" RESET, (rT2 - rT1).total_microseconds() * 1e-6);
 }
 
+bool ROS2Visualizer::too_far_ahead(double stamp) const {
+  // Bag stamps need not share wall time. /clock can lag while replay is paused or accelerated.
+  if (!live_clock_guard || _node->get_clock()->ros_time_is_active())
+    return false;
+  return stamp > _node->now().seconds() + 1.0;
+}
+
+bool ROS2Visualizer::check_camera_timestamp(int cam_id, double timestamp, double time_delta) {
+  if (timestamp < 0.0 || too_far_ahead(timestamp)) {
+    PRINT_WARNING(YELLOW "[ROS2Visualizer]: dropping cam%d invalid/future stamp %.6f\n" RESET, cam_id, timestamp);
+    return false;
+  }
+
+  auto it = camera_last_timestamp.find(cam_id);
+  if (it != camera_last_timestamp.end() && timestamp < it->second + time_delta) {
+    if (timestamp >= it->second - 1.0)
+      return false;
+
+    // Undo a bad queued first frame only. Never rewind the tracker or the running filter.
+    std::lock_guard<std::mutex> lock(camera_queue_mtx);
+    if (timestamp <= last_processed_camera || _app->imu_window_admitted()) {
+      RCLCPP_WARN_THROTTLE(_node->get_logger(), *_node->get_clock(), 5000,
+                           "Camera clock moved backward. Restart OpenVINS for a new timeline.");
+      return false;
+    }
+    camera_queue.erase(std::remove_if(camera_queue.begin(), camera_queue.end(), [=](const CameraData &frame) {
+      return frame.sensor_ids.front() == cam_id && frame.timestamp > timestamp;
+    }), camera_queue.end());
+    PRINT_WARNING(YELLOW "[ROS2Visualizer]: discarded future startup frame for cam%d\n" RESET, cam_id);
+  }
+  camera_last_timestamp[cam_id] = timestamp;
+  return true;
+}
+
 void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr msg) {
 
   // convert into correct format
@@ -442,6 +478,15 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
   message.timestamp = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
   message.wm << msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z;
   message.am << msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z;
+
+  // Before admission StartupImuBuffer can discard and rebuild a discontinuous window.
+  if (message.timestamp < 0.0 || too_far_ahead(message.timestamp) ||
+      (_app->imu_window_admitted() && message.timestamp <= last_imu_timestamp)) {
+    RCLCPP_WARN_THROTTLE(_node->get_logger(), *_node->get_clock(), 5000,
+                         "Dropping invalid, future or non-monotonic IMU stamp %.6f", message.timestamp);
+    return;
+  }
+  last_imu_timestamp = message.timestamp;
 
   // send it to our VIO system
   _app->feed_measurement_imu(message);
@@ -475,7 +520,12 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
       while (!camera_queue.empty() && camera_queue.at(0).timestamp < timestamp_imu_inC) {
         auto rT0_1 = boost::posix_time::microsec_clock::local_time();
         double update_dt = 100.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
-        _app->feed_measurement_camera(camera_queue.at(0));
+        if (camera_queue.front().timestamp < last_processed_camera) {
+          camera_queue.pop_front();
+          continue;
+        }
+        last_processed_camera = camera_queue.front().timestamp;
+        _app->feed_measurement_camera(camera_queue.front());
         visualize();
         camera_queue.pop_front();
         auto rT0_2 = boost::posix_time::microsec_clock::local_time();
@@ -497,13 +547,12 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
 
 void ROS2Visualizer::callback_monocular(const sensor_msgs::msg::Image::SharedPtr msg0, int cam_id0) {
 
-  // Check if we should drop this image
+  // Check if we should drop this image (rate limit + future/backward timestamp outlier guard)
   double timestamp = msg0->header.stamp.sec + msg0->header.stamp.nanosec * 1e-9;
   double time_delta = 1.0 / _app->get_params().track_frequency;
-  if (camera_last_timestamp.find(cam_id0) != camera_last_timestamp.end() && timestamp < camera_last_timestamp.at(cam_id0) + time_delta) {
+  if (!check_camera_timestamp(cam_id0, timestamp, time_delta)) {
     return;
   }
-  camera_last_timestamp[cam_id0] = timestamp;
 
   // Get the image
   cv_bridge::CvImageConstPtr cv_ptr;
@@ -537,13 +586,15 @@ void ROS2Visualizer::callback_monocular(const sensor_msgs::msg::Image::SharedPtr
 void ROS2Visualizer::callback_stereo(const sensor_msgs::msg::Image::ConstSharedPtr msg0, const sensor_msgs::msg::Image::ConstSharedPtr msg1,
                                      int cam_id0, int cam_id1) {
 
-  // Check if we should drop this image
+  // Check if we should drop this image (rate limit + future/backward timestamp outlier guard)
   double timestamp = msg0->header.stamp.sec + msg0->header.stamp.nanosec * 1e-9;
   double time_delta = 1.0 / _app->get_params().track_frequency;
-  if (camera_last_timestamp.find(cam_id0) != camera_last_timestamp.end() && timestamp < camera_last_timestamp.at(cam_id0) + time_delta) {
+  const double right_stamp = rclcpp::Time(msg1->header.stamp).seconds();
+  if (too_far_ahead(right_stamp) || std::abs(right_stamp - timestamp) > 1.0)
+    return;
+  if (!check_camera_timestamp(cam_id0, timestamp, time_delta)) {
     return;
   }
-  camera_last_timestamp[cam_id0] = timestamp;
 
   // Get the image
   cv_bridge::CvImageConstPtr cv_ptr0;

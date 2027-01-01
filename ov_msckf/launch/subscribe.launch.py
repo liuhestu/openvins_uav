@@ -41,6 +41,8 @@ launch_args = [
     DeclareLaunchArgument("max_cameras", default_value="2"),
     DeclareLaunchArgument("use_stereo", default_value="true"),
 
+    DeclareLaunchArgument("use_sim_time", default_value="false"),
+    DeclareLaunchArgument("live_clock_guard", default_value="true", description="Check live stamps against wall time. Disable for external bag playback."),
     # Dataset and ROS 2 bag playback
     DeclareLaunchArgument("dataset", default_value="V1_01_easy"),
     DeclareLaunchArgument(
@@ -139,6 +141,8 @@ def launch_setup(context):
         output="screen",
         parameters=[{
             "config_path": config_path,
+            "use_sim_time": parameter("use_sim_time", bool),
+            "live_clock_guard": not dobag and _is_true(value("live_clock_guard")),
             "verbosity": parameter("verbosity", str),
             "use_stereo": parameter("use_stereo", bool),
             "max_cameras": parameter("max_cameras", int),
@@ -218,6 +222,8 @@ def launch_setup(context):
             "--rate", str(bag_rate),
             "--disable-keyboard-controls",
         ]
+        if _is_true(value("use_sim_time")):
+            bag_cmd.append("--clock")
         bag_topics = value("bag_topics").split()
         if bag_topics:
             bag_cmd.extend(["--topics", *bag_topics])
